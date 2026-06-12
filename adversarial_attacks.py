@@ -97,3 +97,34 @@ def pgd_attack(
         adv_images = adv_images.detach()
 
     return  adv_images
+
+def evaluate_pgd(model, dataloader, criterion, device, epsilon, alpha, num_steps):
+    model.eval()
+    correct = 0
+    total = 0
+    running_loss = 0.0
+
+    for images, labels in dataloader:
+        images, labels = images.to(device), labels.to(device)
+
+        adv_images = pgd_attack(
+            model = model,
+            images = images,
+            labels = labels,
+            criterion = criterion,
+            epsilon = epsilon,
+            alpha = alpha,
+            num_steps = num_steps,
+            random_start = True
+        )
+
+        with torch.no_grad():
+            output = model(adv_images)
+            loss = criterion(output, labels)
+            pred = torch.argmax(output, dim=1)
+            correct += (pred == labels).sum().item()
+
+            total += labels.size(0)
+            running_loss += loss.item() * images.size(0)
+
+    return running_loss / total, correct / total

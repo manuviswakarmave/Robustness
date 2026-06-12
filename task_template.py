@@ -7,7 +7,7 @@ from torchvision.models import resnet18, resnet34, resnet50
 
 from adversarial_training import train_adversarial_model
 from baseline_model import train_model, validate_model
-from adversarial_attacks import evaluate_fgsm
+from adversarial_attacks import evaluate_fgsm, evaluate_pgd
 from submission_check import check_submission_requirements, print_submission_check_results
 
 # the dataset is provided as a .npz file (compressed numpy archive)
@@ -63,7 +63,13 @@ class TensorImageDataset(Dataset):
 
 train_transform = transforms.Compose([
     transforms.RandomCrop(32, padding=4),
-    transforms.RandomHorizontalFlip(),
+    transforms.RandomHorizontalFlip(p=0.5),
+    transforms.RandomErasing(
+        p=0.25,
+        scale=(0.02, 0.12),
+        ratio=(0.3, 3.3),
+        value=0.0
+    ),
 ])
 
 val_transform = None
@@ -100,7 +106,9 @@ val_dataset = Subset(val_base_dataset, val_indices)
 train_loader = DataLoader(
     train_dataset,
     batch_size=128,
-    shuffle=True
+    shuffle=True,
+    num_workers=0,
+    pin_memory=True
 )
 
 val_loader = DataLoader(
@@ -111,113 +119,146 @@ val_loader = DataLoader(
 
 
 device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-
 model = model.to(device)
 
-criterion = nn.CrossEntropyLoss()
+criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
+
+epsilon = 8 / 255
+alpha = 2 / 255
+pgd_steps_train = 5
+pgd_steps_val = 5
+
+clean_epochs = 30
+
+
 
 optimizer = torch.optim.SGD(
     model.parameters(),
     lr=0.05,
     momentum=0.9,
-    weight_decay=5e-4
+    weight_decay=1e-3
 
 )
 
-baseline_model = train_model(
-    model = model,
-    train_loader = train_loader,
-    optimizer = optimizer,
-    criterion=criterion,
-    device = device,
-    num_epochs = 50
+scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+    optimizer,
+    T_max=clean_epochs
 )
-
-torch.save(baseline_model.state_dict(), "baseline_model.pt")
-
-
-model.load_state_dict(torch.load("baseline_model.pt", map_location=device))
+#__________________________________________________
+# Baseline model training
+#__________________________________________________
 
 
-val_loss, val_acc = validate_model(
-    model = model,
-    val_loader=val_loader,
-    criterion=criterion,
-    device = device
-)
+print("############# Clean Training ###############")
 
-print("###########base model#####################")
-
-print(f"Validation Loss: {val_loss:.4f}")
-print(f"Validation Accuracy: {val_acc:.4f}")
-
-epsilon = 8 / 255
-fgsm_loss, fgsm_acc = evaluate_fgsm(
+baseline_model, clean_history = train_model(
     model=model,
+    train_loader=train_loader,
+    optimizer=optimizer,
+    criterion=criterion,
+    device=device,
+    num_epochs=clean_epochs,
+    val_loader=val_loader,
+    scheduler=scheduler,
+    checkpoint_path="best_clean_model.pt"
+)
+
+fgsm_loss, fgsm_acc = evaluate_fgsm(
+    model=baseline_model,
     dataloader=val_loader,
     criterion=criterion,
     device=device,
     epsilon=epsilon
 )
 
-print(f"FGSM Loss: {fgsm_loss:.4f}")
-print(f"FGSM Accuracy: {fgsm_acc:.4f}")
-
-
-alpha = 2/255
-pgd_steps = 5
-
-adv_optimizer = torch.optim.SGD(
-    model.parameters(),
-    lr=1e-4,
-    momentum=0.9,
-    weight_decay=5e-4
+pgd_loss, pgd_acc = evaluate_pgd(
+    model=baseline_model,
+    dataloader=val_loader,
+    criterion=criterion,
+    device=device,
+    epsilon=epsilon,
+    alpha=alpha,
+    num_steps=5
 )
 
+print("########### Best clean model ###########")
+print(f"FGSM Loss: {fgsm_loss:.4f}")
+print(f"FGSM Accuracy: {fgsm_acc:.4f}")
+print(f"PGD Loss: {pgd_loss:.4f}")
+print(f"PGD Accuracy: {pgd_acc:.4f}")
+
+
+#_________________________________________
+#Adversarial fine tuning
+#__________________________________________
+
+adv_epochs = 35
+
+adv_optimizer = torch.optim.SGD(
+    baseline_model.parameters(),
+    lr=0.005,
+    momentum = 0.9,
+    weight_decay=1e-3
+)
+
+adv_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+    adv_optimizer,
+    T_max=adv_epochs
+)
+
+print("############ Adversarial Training ############")
 adv_model, adv_history = train_adversarial_model(
-    model=model,
+    model=baseline_model,
     train_loader=train_loader,
     optimizer=adv_optimizer,
     criterion=criterion,
     device=device,
-    num_epochs=50,
+    num_epochs=adv_epochs,
     epsilon=epsilon,
     alpha=alpha,
-    pgd_steps=pgd_steps,
-    clean_weight=0.5,
-    adv_weight=0.5
+    pgd_steps=5,
+    clean_weight=0.3,
+    adv_weight=0.7,
+    val_loader=val_loader,
+    scheduler=adv_scheduler,
+    checkpoint_path="robust_model.pt",
+    val_pgd_steps=5,
+    min_clean_acc=0.50
 )
 
-
-torch.save(adv_model.state_dict(), "robust_model.pt")
-
-
-model.load_state_dict(torch.load("robust_model.pt", map_location=device))
+print("########### Final robust model ###########")
 
 val_loss, val_acc = validate_model(
-    model = model,
+    model=adv_model,
     val_loader=val_loader,
     criterion=criterion,
-    device = device
+    device=device
 )
 
-print("###########Robust model#####################")
-
-print(f"Validation Loss: {val_loss:.4f}")
-print(f"Validation Accuracy: {val_acc:.4f}")
-
 fgsm_loss, fgsm_acc = evaluate_fgsm(
-    model=model,
+    model=adv_model,
     dataloader=val_loader,
     criterion=criterion,
     device=device,
     epsilon=epsilon
 )
 
+pgd_loss, pgd_acc = evaluate_pgd(
+    model=adv_model,
+    dataloader=val_loader,
+    criterion=criterion,
+    device=device,
+    epsilon=epsilon,
+    alpha=alpha,
+    num_steps=5
+)
 
-
+print(f"Validation Loss: {val_loss:.4f}")
+print(f"Validation Accuracy: {val_acc:.4f}")
 print(f"FGSM Loss: {fgsm_loss:.4f}")
 print(f"FGSM Accuracy: {fgsm_acc:.4f}")
+print(f"PGD Loss: {pgd_loss:.4f}")
+print(f"PGD Accuracy: {pgd_acc:.4f}")
 
 model_path = "robust_model.pt"
 model_name = "resnet34"
@@ -231,6 +272,8 @@ checked_model, results = check_submission_requirements(
 )
 
 print_submission_check_results(results)
+
+
 
 
 

@@ -49,7 +49,7 @@ BASE_URL = "http://34.63.153.158"
 API_KEY = "5cd96dee6700b068d36678d03d1b1cec"  # replace with your actual API key
 
 MODEL_PATH = "robust_model.pt"  # replace with your actual model path
-MODEL_NAME = "resnet18"  # replace with your actual model architecture - resnet18, resnet34, or resnet50
+MODEL_NAME = "resnet34"  # replace with your actual model architecture - resnet18, resnet34, or resnet50
 
 SUBMIT = True  # set to True to enable submission
 
